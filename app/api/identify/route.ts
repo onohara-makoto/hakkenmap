@@ -2,12 +2,85 @@ import { NextRequest, NextResponse } from 'next/server'
 import { GoogleGenAI } from '@google/genai'
 import { createClient } from '@/app/lib/supabase/server'
 import { parseHints, buildPrompt } from '@/app/lib/identify/hints'
-import { enrichWithInat } from '@/app/lib/identify/inat'
+import { enrichWithInat, type Lineage } from '@/app/lib/identify/inat'
+import {
+  classify, coarser, normalizeRank, rankFromName,
+  type Group, type Rank, type RankInput, type RankedResult,
+} from '@/app/lib/identify/rank'
 
-export type IdentifyResult = {
+/** rank が genus / family のとき name は属・科の学名、commonName は「〜の仲間」 */
+export type IdentifyResult = RankedResult
+
+type GeminiGroup = { scientificName?: unknown; commonName?: unknown }
+type GeminiCandidate = {
+  commonName?: unknown
+  scientificName?: unknown
+  confidence?: unknown
+  rank?: unknown
+  kingdom?: unknown
+  genus?: GeminiGroup
+  family?: GeminiGroup
+  toxicity?: unknown
+  poisonousLookalike?: unknown
+}
+type Parsed = {
   name: string
   commonName: string | null
   score: number
+  rank: Rank
+  isFungus: boolean
+  genus: Group | null
+  family: Group | null
+  toxic: boolean
+  lookalike: boolean
+}
+
+const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+
+function toGroup(g: GeminiGroup | undefined): Group | null {
+  const name = text(g?.scientificName)
+  return name ? { name, commonName: text(g?.commonName) } : null
+}
+
+function parseCandidate(r: GeminiCandidate): Parsed {
+  const name = text(r.scientificName) ?? ''
+  const geminiRank = r.rank === 'genus' || r.rank === 'family' ? r.rank : 'species'
+  const rank = coarser(geminiRank, rankFromName(name))
+  // 属名は学名の1語目と一致するときだけ Gemini の和名を信用する
+  const first = name.split(/\s+/)[0] ?? ''
+  const g = toGroup(r.genus)
+  const genus = rank === 'species' && first
+    ? { name: first, commonName: g && g.name.toLowerCase() === first.toLowerCase() ? g.commonName : null }
+    : g
+  return {
+    name,
+    commonName: text(r.commonName),
+    score: typeof r.confidence === 'number' ? r.confidence : 0,
+    rank,
+    isFungus: r.kingdom === 'Fungi',
+    genus,
+    family: toGroup(r.family),
+    toxic: r.toxicity === 'deadly' || r.toxicity === 'poisonous',
+    lookalike: r.poisonousLookalike === true,
+  }
+}
+
+/** iNat の分類があれば優先 (rank は粗いほう、属・科は iNat) */
+function toRankInput(c: Parsed, lin: Lineage | undefined, nearby: Set<string> | null): RankInput {
+  const inatRank = normalizeRank(lin?.rank)
+  // rerank で学名が正規化された場合、1語目と合わない属情報は使わない
+  const first = c.name.split(/\s+/)[0] ?? ''
+  const genus = c.genus && c.rank === 'species' && c.genus.name.toLowerCase() !== first.toLowerCase()
+    ? { name: first, commonName: null }
+    : c.genus
+  return {
+    ...c,
+    rank: inatRank ? coarser(c.rank, inatRank) : c.rank,
+    isFungus: lin?.iconic ? lin.iconic === 'Fungi' : c.isFungus,
+    genus: lin?.genus ?? genus,
+    family: lin?.family ?? c.family,
+    fit: nearby ? nearby.has(c.name.toLowerCase()) : null,
+  }
 }
 
 type ErrorCode =
@@ -71,7 +144,7 @@ export async function POST(request: NextRequest) {
   const hints = parseHints(formData)
   const prompt = buildPrompt(hints)
 
-  let text: string
+  let raw: string
   try {
     const result = await genAI.models.generateContent({
       model: 'gemini-3.8-flash',
@@ -86,7 +159,7 @@ export async function POST(request: NextRequest) {
         },
       ],
     })
-    text = result.text ?? ''
+    raw = result.text ?? ''
   } catch (e) {
     console.error('[Gemini] API呼び出しエラー:', e)
     const message = e instanceof Error ? e.message : String(e)
@@ -99,26 +172,31 @@ export async function POST(request: NextRequest) {
       isTransient ? 503 : 500
     )
   }
-  console.log('[Gemini] レスポンス:', text)
+  console.log('[Gemini] レスポンス:', raw)
 
-  let parsed: { commonName: string; scientificName: string; confidence: number }[] = []
+  let parsed: GeminiCandidate[] = []
   try {
-    const match = text.match(/\[[\s\S]*\]/)
+    const match = raw.match(/\[[\s\S]*\]/)
     if (match) parsed = JSON.parse(match[0])
+    if (!Array.isArray(parsed)) throw new Error('not array')
   } catch {
-    console.error('[Gemini] JSON解析エラー:', text)
+    console.error('[Gemini] JSON解析エラー:', raw)
     return fail('識別結果の解析に失敗しました', 'ai_error', 500)
   }
 
-  let results: IdentifyResult[] = parsed.map((r) => ({
-    name: r.scientificName ?? '',
-    commonName: r.commonName ?? null,
-    score: r.confidence ?? 0,
-  }))
+  let candidates = parsed.filter((r) => typeof r === 'object' && r !== null).map(parseCandidate)
+  let nearby: Set<string> | null = null
+  let lineage = new Map<string, Lineage>()
 
-  if (process.env.IDENTIFY_INAT !== 'off' && results.length > 0) {
-    results = await enrichWithInat(results, hints)
+  if (process.env.IDENTIFY_INAT !== 'off' && candidates.length > 0) {
+    const fungi = candidates[0].isFungus
+    ;({ candidates, nearby, lineage } = await enrichWithInat(candidates, hints, fungi))
   }
+
+  // キノコは条件を満たすときだけ種名、それ以外は属・科の「仲間」に丸める
+  const results: IdentifyResult[] = classify(
+    candidates.map((c) => toRankInput(c, lineage.get(c.name.toLowerCase()), nearby))
+  )
 
   return NextResponse.json({ results })
 }

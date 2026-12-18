@@ -28,7 +28,7 @@ for (const [file, exp] of Object.entries(expected)) {
       file, run: i + 1, status: res.status, ms,
       top1: !!want && names[0] === want,
       top3: !!want && names.slice(0, 3).includes(want),
-      genus: !!exp.acceptGenus && names.some((n) => n.startsWith(exp.acceptGenus.toLowerCase() + ' ')),
+      genus: !!exp.acceptGenus && names.some((n) => n === exp.acceptGenus.toLowerCase() || n.startsWith(exp.acceptGenus.toLowerCase() + ' ')),
       hasCommonName: (json.results ?? []).every((r) => r.commonName && r.commonName !== r.name),
       results: json.results ?? json,
     })
