@@ -35,13 +35,20 @@ const BASE_PROMPT = `この写真に写っている植物・きのこ・生き�
   {
     "commonName": "日本語の一般名（例: ヒマワリ、ベニテングタケ）",
     "scientificName": "学名",
-    "confidence": 0.0〜1.0の信頼度
+    "confidence": 0.0〜1.0の信頼度,
+    "rank": "species | genus | family（写真から確実に言える最も細かい階級）",
+    "kingdom": "Fungi | Plantae | Animalia | other",
+    "genus": { "scientificName": "属の学名", "commonName": "属の和名（例: テングタケ属）" },
+    "family": { "scientificName": "科の学名", "commonName": "科の和名（例: イグチ科）" },
+    "toxicity": "deadly | poisonous | edible | unknown（きのこのみ。それ以外は unknown）",
+    "poisonousLookalike": true/false（見た目が似た毒きのこがあるか。きのこのみ）
   }
 ]
 
-日本語名が不明な場合は学名をcommonNameに入れてください。`
+日本語名が不明な場合は学名をcommonNameに入れてください。
+rank が genus / family の場合、scientificName には属名・科名を入れてください。`
 
-/** ヒント無しなら従来のプロンプトと同一 */
+/** ヒント無しなら BASE_PROMPT のみ */
 export function buildPrompt(hints: IdentifyHints): string {
   const lines: string[] = []
   if (hints.lat != null && hints.lng != null) {

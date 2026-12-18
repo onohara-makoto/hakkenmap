@@ -511,6 +511,11 @@ export default function NewObservationPage() {
                       <p className="text-xs text-ink-muted">識別できませんでした</p>
                     ) : (
                       <div className="flex flex-col gap-1">
+                        {identifyResults.some((r) => r.caution) && (
+                          <p role="alert" className="text-xs font-medium mb-1 text-danger">
+                            ⚠ 毒キノコの可能性があるため、種名は表示していません。絶対に食べないでください。
+                          </p>
+                        )}
                         {identifyResults.map((r, i) => {
                           const isSelected = selectedResultIndex === i
                           return (
@@ -526,7 +531,14 @@ export default function NewObservationPage() {
                                 color: isSelected ? 'var(--on-primary)' : 'var(--ink)',
                               }}
                             >
-                              <span className="flex-1 font-medium">{r.commonName ?? r.name}</span>
+                              <span className="flex-1 font-medium">
+                                {r.commonName ?? r.name}
+                                {r.members && r.rank !== 'species' && (
+                                  <span className="block text-xs font-normal opacity-70">
+                                    候補: {r.members.join('、')}
+                                  </span>
+                                )}
+                              </span>
                               <span className="text-xs opacity-70">
                                 {isSelected ? '✓ 選択中' : `${Math.round(r.score * 100)}%`}
                               </span>

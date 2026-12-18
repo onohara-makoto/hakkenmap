@@ -1,4 +1,5 @@
 import type { NearbyMap, TaxaMap, TaxonInfo, Candidate } from './rerank'
+import type { Group } from './rank'
 import { rerank } from './rerank'
 import type { IdentifyHints } from './hints'
 
@@ -44,6 +45,18 @@ function cacheSet<T>(m: Map<string, Entry<T>>, k: string, v: T, ttl: number) {
 
 const nearCache = new Map<string, Entry<NearbyMap>>()
 const taxaCache = new Map<string, Entry<TaxonInfo | null>>()
+const lineageCache = new Map<string, Entry<Lineage>>()
+
+/** iNat の分類情報 (属・科は ancestors から) */
+export type Lineage = { rank: string | null; iconic: string | null; genus: Group | null; family: Group | null }
+
+export type InatResult<T> = {
+  candidates: T[]
+  /** 周辺・撮影月の記録がある学名 (小文字)。null = 位置なし/取得失敗 */
+  nearby: Set<string> | null
+  /** key は rerank 後の学名 (小文字) */
+  lineage: Map<string, Lineage>
+}
 
 // 直列キュー: 前回リクエスト完了から MIN_INTERVAL_MS 以上あける
 let chain: Promise<unknown> = Promise.resolve()
@@ -109,9 +122,10 @@ function monthWindow(m: number) {
   return `${prev},${m},${next}`
 }
 
-async function fetchNearby(h: IdentifyHints, signal: AbortSignal): Promise<NearbyMap | null> {
+/** iconic = 'Fungi' などで分類群を絞る (全分類の上位100件にはキノコがほぼ入らないため) */
+async function fetchNearby(h: IdentifyHints, iconic: string | null, signal: AbortSignal): Promise<NearbyMap | null> {
   if (h.lat == null || h.lng == null) return null
-  const k = `${h.lat},${h.lng},${h.month ?? ''}`
+  const k = `${h.lat},${h.lng},${h.month ?? ''},${iconic ?? ''}`
   const hit = cacheGet(nearCache, k)
   if (hit) return hit.v
   const q = new URLSearchParams({
@@ -123,6 +137,7 @@ async function fetchNearby(h: IdentifyHints, signal: AbortSignal): Promise<Nearb
     per_page: '100',
   })
   if (h.month != null) q.set('month', monthWindow(h.month))
+  if (iconic) q.set('iconic_taxa', iconic)
   const json = await getJson(`/observations/species_counts?${q}`, signal)
   if (!isRec(json) || !Array.isArray(json.results)) return null
   const map: NearbyMap = new Map()
@@ -130,7 +145,11 @@ async function fetchNearby(h: IdentifyHints, signal: AbortSignal): Promise<Nearb
     if (!isRec(r) || !isRec(r.taxon)) continue
     const name = str(r.taxon.name)
     if (!name || typeof r.count !== 'number') continue
-    map.set(name.toLowerCase(), { count: r.count, commonName: str(r.taxon.preferred_common_name) })
+    map.set(name.toLowerCase(), {
+      count: r.count,
+      commonName: str(r.taxon.preferred_common_name),
+      id: typeof r.taxon.id === 'number' ? r.taxon.id : null,
+    })
   }
   cacheSet(nearCache, k, map, NEAR_TTL)
   return map
@@ -153,7 +172,12 @@ async function lookupTaxon(name: string, signal: AbortSignal): Promise<TaxonInfo
     // 学名一致、または同義名として検索語にヒット (matched_term) したものだけ採用
     const matched = str(r.matched_term)?.toLowerCase()
     if (n.toLowerCase() === k || matched === k) {
-      found = { name: n, commonName: str(r.preferred_common_name) }
+      found = {
+        name: n,
+        commonName: str(r.preferred_common_name),
+        id: typeof r.id === 'number' ? r.id : null,
+        rank: str(r.rank),
+      }
       break
     }
   }
@@ -161,22 +185,56 @@ async function lookupTaxon(name: string, signal: AbortSignal): Promise<TaxonInfo
   return found
 }
 
+function toGroup(v: unknown): Group | null {
+  if (!isRec(v)) return null
+  const name = str(v.name)
+  return name ? { name, commonName: str(v.preferred_common_name) } : null
+}
+
+/** taxon id → 属・科。ids をまとめて1リクエスト。取得できなかった id は含めない */
+async function lookupLineage(ids: number[], signal: AbortSignal): Promise<Map<number, Lineage>> {
+  const out = new Map<number, Lineage>()
+  const missing: number[] = []
+  for (const id of ids) {
+    const hit = cacheGet(lineageCache, String(id))
+    if (hit) out.set(id, hit.v)
+    else missing.push(id)
+  }
+  if (missing.length === 0) return out
+  const json = await getJson(`/taxa/${missing.join(',')}?locale=ja`, signal)
+  if (!isRec(json) || !Array.isArray(json.results)) return out
+  for (const r of json.results) {
+    if (!isRec(r) || typeof r.id !== 'number') continue
+    const rank = str(r.rank)
+    const ancestors = Array.isArray(r.ancestors) ? r.ancestors.filter(isRec) : []
+    const find = (rk: string) => (rank === rk ? toGroup(r) : toGroup(ancestors.find((a) => a.rank === rk)))
+    const lin: Lineage = { rank, iconic: str(r.iconic_taxon_name), genus: find('genus'), family: find('family') }
+    out.set(r.id, lin)
+    cacheSet(lineageCache, String(r.id), lin, TAXA_TTL)
+  }
+  return out
+}
+
 /** iNat で検証・再ランク。失敗時は入力をそのまま返す (例外は投げない) */
-export async function enrichWithInat(
-  candidates: Candidate[],
-  hints: IdentifyHints
-): Promise<Candidate[]> {
+export async function enrichWithInat<T extends Candidate>(
+  candidates: T[],
+  hints: IdentifyHints,
+  /** キノコ候補がトップ: 周辺種を Fungi に絞り、属・科 (lineage) を取得する */
+  fungi = false
+): Promise<InatResult<T>> {
   const started = Date.now()
+  const remaining = () => TOTAL_TIMEOUT_MS - (Date.now() - started)
   try {
     const signal = AbortSignal.timeout(TOTAL_TIMEOUT_MS)
-    const nearby = await fetchNearby(hints, signal)
+    const nearby = await fetchNearby(hints, fungi ? 'Fungi' : null, signal)
     const taxa: TaxaMap = new Map()
     const targets = candidates.filter((c) => c.name && !nearby?.has(c.name.toLowerCase()))
     let lookups = 0
     for (const c of targets) {
       if (signal.aborted) break
       if (lookups >= MAX_TAXA_LOOKUPS) break
-      if (TOTAL_TIMEOUT_MS - (Date.now() - started) < MIN_REMAINING_FOR_LOOKUP_MS) break
+      // キノコのときは lineage 取得の1回分を残す
+      if (remaining() < MIN_REMAINING_FOR_LOOKUP_MS * (fungi ? 2 : 1)) break
       lookups++
       const t = await lookupTaxon(c.name, signal)
       if (t !== undefined) taxa.set(c.name.trim().toLowerCase(), t)
@@ -184,10 +242,25 @@ export async function enrichWithInat(
     // 全対象を確認できたときだけ減点を適用する
     const complete = taxa.size >= targets.length
     const out = rerank(candidates, nearby, taxa, complete)
-    console.log(`[iNat] 使用 nearby=${nearby ? 'ok' : 'none'} taxa=${taxa.size}/${targets.length} complete=${complete} ${Date.now() - started}ms`)
-    return out
+
+    const lineage = new Map<string, Lineage>()
+    if (fungi && !signal.aborted && remaining() >= MIN_REMAINING_FOR_LOOKUP_MS) {
+      const idByName = new Map<string, number>()
+      nearby?.forEach((v, k) => { if (v.id != null) idByName.set(k, v.id) })
+      taxa.forEach((t) => { if (t?.id != null) idByName.set(t.name.toLowerCase(), t.id) })
+      const ids = [...new Set(out.map((c) => idByName.get(c.name.toLowerCase())).filter((v) => v != null))]
+      const byId = await lookupLineage(ids, signal)
+      for (const c of out) {
+        const id = idByName.get(c.name.toLowerCase())
+        const lin = id != null ? byId.get(id) : undefined
+        if (lin) lineage.set(c.name.toLowerCase(), lin)
+      }
+    }
+
+    console.log(`[iNat] 使用 nearby=${nearby ? 'ok' : 'none'} taxa=${taxa.size}/${targets.length} complete=${complete} lineage=${lineage.size} ${Date.now() - started}ms`)
+    return { candidates: out, nearby: nearby ? new Set(nearby.keys()) : null, lineage }
   } catch (e) {
     console.log(`[iNat] スキップ (${e instanceof Error ? e.message : 'error'}) ${Date.now() - started}ms`)
-    return candidates
+    return { candidates, nearby: null, lineage: new Map() }
   }
 }
